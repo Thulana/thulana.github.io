@@ -148,7 +148,11 @@ They do. In every run, the two speculative modes abandoned the no-speculation te
 
 ### One loose end
 
-Is it at least repeatable? Mostly. Running the same request twice gave bit-identical output without speculation and with DFlash-2. MTP didn't: two runs with the same seed split after a few hundred tokens on a near-tie between `grip` and `grips`. Something in the MTP draft path isn't deterministic in this build, which changes the batch shapes and everything after them. I haven't tracked down what.
+Is it at least repeatable? Mostly. Running the same request twice gave bit-identical output without speculation and with DFlash-2. MTP didn't: two runs with the same seed split after a few hundred tokens on a near-tie between `grip` and `grips`.
+
+It isn't randomness, and it isn't the arithmetic this time. The first request after starting the server always gives one pelican, and every request after it gives another, whatever ran in between: a one-token request, a haiku, a different seed. The MTP drafter keeps one small thing between requests: the last hidden-state row of the previous answer, which it pairs with the first token of the next prompt. The per-request reset in [`common/speculative.cpp`](https://github.com/ggml-org/llama.cpp/blob/b13077/common/speculative.cpp#L2077-L2096) clears the draft sampler but not that row. On a fresh server the row is all zeros. On a warm server it's whatever the previous request ended on. That shifts the drafter's guesses by a percent or two from the first round, a near-tie guess flips, and the batch shapes do the rest.
+
+I checked it the blunt way: save the server slot, zero that one row in the saved file, restore it and ask again. The fresh-server pelican came back bit for bit, and restoring the stale row brought the warm one back, each time I toggled it. The output quality doesn't change, because the target still verifies every draft. But "same seed, same answer" with MTP in this build only holds if you also restart the server.
 
 ## Does it matter ?
 
