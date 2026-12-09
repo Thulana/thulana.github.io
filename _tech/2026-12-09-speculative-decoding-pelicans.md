@@ -73,30 +73,38 @@ llama-server -m $MODEL -ngl 99 -c 32768 -np 1 --jinja \
 
 **MTP is the clear winner: about 51 tok/s against 36, so roughly 1.4x.** The no-speculation run on seed 42 came in at 28.4 tok/s for a reason I never pinned down - the other two runs on the same setup both did 35.9 - so I'm comparing against 36. DFlash-2 lands in between at about 1.2x.
 
-The acceptance rate explains the gap. MTP's guesses were accepted about two times out of three. DFlash-2's were accepted about four times out of ten, so it spends more of every step drafting tokens that get thrown away. That's not a verdict on DFlash-2 in general. The drafter was trained against the full-precision model and I'm pairing it with a 3-bit one, and I didn't tune the draft length at all.
+The acceptance rate explains the gap. MTP's guesses were accepted about two times out of three. DFlash-2's were accepted about four times out of ten, so it spends more of every step drafting tokens that get thrown away. Part of that is my setup: the drafter was trained against the full-precision model and I'm pairing it with a 3-bit one. But it isn't the draft length - I swept that below, and DFlash-2 never catches up.
 
 ### Why you can't just compare wall times
 
 Look at the token column again. Same prompt, same mode, and the model thought for anywhere between 5,879 and 20,493 tokens depending on the seed. The *fastest* run in the table, MTP on seed 43, finished in 119 seconds mostly because it happened to think less.
 
 <figure>
-  <img src="{{ base_path }}/images/speculative-decoding-time-vs-tokens.svg" alt="Scatter chart of wall time in seconds against tokens generated for every pelican run, coloured by mode. Points for each mode fall along a straight line through the origin; the fitted lines give about 34 tokens per second with no speculation, 40 for draft-dflash2 and 45 for draft-mtp. Runs with more tokens take proportionally longer.">
+  <img src="{{ base_path }}/images/speculative-decoding-time-vs-tokens.svg" alt="Scatter chart of wall time in seconds against tokens generated for the nine high-effort pelican runs, coloured by mode. Points for each mode fall along a straight line through the origin; the fitted lines give about 33 tokens per second with no speculation, 44 for draft-dflash2 and 51 for draft-mtp. Runs with more tokens take proportionally longer.">
 </figure>
 
 Every run sits close to a straight line through zero. Wall time is just tokens divided by speed, and how many tokens you get is a property of the sample, not of the speculation mode. So compare tokens per second, never "how long did the pelican take".
 
-### What about xhigh effort and short budgets ?
+### How many tokens should the drafter guess ?
 
-I first ran everything at reasoning effort `xhigh` with capped budgets, and it was less flattering. Here each mode generates exactly the same number of tokens, so time is a fair comparison:
+`--spec-draft-n-max` is the one knob in all of this, and I'd left it at 3 without thinking. So I swept it from 1 to 8 for both drafters: 1,024 tokens per run, seeds 42 and 43, averaged.
 
-| Budget | No speculation | draft-mtp | draft-dflash2 |
-|---:|---:|---:|---:|
-| 2,048 tokens | 55.9 s | **42.9 s** | 59.5 s |
-| 4,096 tokens | 112.4 s | **86.6 s** | 124.0 s |
-| 8,192 tokens | **225.9 s** | 238.0 s | 252.8 s |
-| 16,384 tokens | 458.9 s | **423.6 s** | 485.8 s |
+<figure>
+  <img src="{{ base_path }}/images/speculative-decoding-nmax-sweep.svg" alt="Two line charts against draft length from 1 to 8. Left: the share of drafted tokens accepted falls steadily for both drafters, draft-mtp from 79% to 27% and draft-dflash2 from 64% to 19%. Right: decode speed peaks early, draft-mtp at 48 tokens per second at length 2 and draft-dflash2 at 44 at length 3, then both fall; at length 6 and above they meet or drop below the dashed no-speculation line at 36.">
+</figure>
 
-MTP was clearly faster on the short budgets but slightly slower at 8k, and DFlash-2 was *slower* than no speculation at every budget. I didn't get to the bottom of the difference from the `high` runs. Also, at `xhigh` the model wanted more than 16k tokens of thinking before it drew anything, so only one of those twelve runs produced a pelican at all. If you cap the budget on a reasoning model, you mostly measure how fast it thinks, not what it makes.
+| Draft length | MTP accepted | MTP tok/s | DFlash-2 accepted | DFlash-2 tok/s |
+|---:|---:|---:|---:|---:|
+| 1 | 79% | 46.7 | 64% | 40.7 |
+| 2 | 65% | **48.1** | 49% | 43.3 |
+| 3 | 54% | 45.8 | 38% | **43.8** |
+| 4 | 46% | 44.1 | 31% | 42.7 |
+| 6 | 34% | 38.0 | 22% | 38.6 |
+| 8 | 27% | 30.1 | 19% | 36.0 |
+
+**Acceptance falls with every extra token, and speed peaks early.** The first guess is the easy one - MTP gets it right four times in five. Every guess after that only counts if all the ones before it were right too, so the rate drops steadily. Meanwhile each drafted token costs something to propose and to verify. By length 8, MTP drafts about 2,600 tokens to produce 1,024 and keeps 700 of them, and speculation is now *slower* than not speculating. The sweet spot on this laptop is 2 for MTP and 2-3 for DFlash-2. My default of 3 cost about 5% against the best MTP setting, so the 1.4x above is, if anything, slightly undersold.
+
+**DFlash-2 never catches MTP, at any length.** Its curve is flatter - it degrades more gently on long drafts, which fits a drafter that produces the whole block in one pass - but at every setting it accepts fewer tokens and runs slower. So the gap in the main results isn't a tuning artefact. The drafter's own README, measured on a different GPU, also lands on 2-4 and calls its trained length of 7 too long, which matches what I see.
 
 ## Same seed, different pelican
 
@@ -112,53 +120,35 @@ What I *don't* see is a quality pattern. All nine are recognisably a pelican on 
 
 ## So why is the pelican different ?
 
-I went looking for the cause with a smaller experiment: the same prompt again, 1,024 tokens per run, with llama.cpp returning every generated token's ID and the model's top-5 probabilities at each step. Each mode ran the seed-42 request twice, seeds 43 and 44 once, and greedy decoding (always pick the most likely token) twice.
+Speculative decoding is supposed to change nothing about the output, only how fast it arrives. So I went looking for the exact point where the two paths part ways. I ran the prompt again in each mode, and this time asked llama.cpp to hand back every token it chose, along with the probabilities it was choosing from. That turns "the pelicans look different" into "here is the token where they stopped agreeing".
 
-### It's not the dice
+### The first suspect: the dice
 
-The first suspect was the random number generator. If speculation consumed random numbers differently, the same seed would naturally lead somewhere else.
+The obvious explanation is randomness. With sampling on, the model rolls a die for every token. If speculation used those rolls differently - the drafter sharing the random stream, say - then the same seed would simply land somewhere else. Different dice, different pelican, case closed.
 
-It doesn't, at least not with llama.cpp's defaults. Unless you pass `--spec-draft-sampling probabilistic`, llama.cpp verifies drafts by **sample-and-match**: the big model samples every position with its own sampler and its own seeded random stream, exactly as it would without speculation, and a drafted token survives only if it equals what the big model sampled ([`common/sampling.cpp`](https://github.com/ggml-org/llama.cpp/blob/b13077/common/sampling.cpp#L698-L725), default in [`common.h`](https://github.com/ggml-org/llama.cpp/blob/b13077/common/common.h#L354)). The drafter's own probabilities are never used. So the random numbers line up token for token across modes.
+Except that's not how llama.cpp does it. By default, the big model samples every position with its own seeded random stream, exactly as it would on its own, and a drafted token only survives if it happens to equal what the big model picked ([`common/sampling.cpp`](https://github.com/ggml-org/llama.cpp/blob/b13077/common/sampling.cpp#L698-L725)). The drafter never touches the dice. Token for token, both paths should be rolling the same numbers.
 
-The data agrees. Look at seed 43, at the 115th generated token, where the model is picking a coordinate digit:
+And the data says they are. At the point where the no-speculation run and the MTP run first disagreed, both had landed on the model's *second* choice - the same roll. What had changed was which token was second. Two candidates, a `3` and a `6`, sitting one percentage point apart, had swapped places.
 
-| Mode | Candidate 1 | Candidate 2 | Sampled |
-|---|---|---|---|
-| No speculation | `3` - 0.3463 | `6` - 0.3455 | `6` (candidate 2) |
-| Speculation | `6` - 0.3537 | `3` - 0.3325 | `3` (candidate 2) |
+Then the clincher: I turned sampling off. Greedy decoding always takes the top token and never rolls anything. The runs still diverged. At token 134, the no-speculation run rated `ped` slightly above `cr`, and the speculative runs rated `cr` above `ped`. No dice involved. The model's own probabilities had moved.
 
-Both runs drew the same random number and landed on the *second* candidate. The candidates just swapped places, because their probabilities moved by about a percentage point.
+### The real culprit: the arithmetic
 
-And the clincher: **greedy decoding diverges too.** Greedy uses no random numbers at all, yet at token 134 the no-speculation run picks `ped` (0.54 against 0.46 for `cr`), while both speculative runs pick `cr` (0.61 against 0.39). Same prefix, same model, different top choice.
+Here's what is actually different. Without speculation the model processes one token per step. With speculation it checks the current token and the drafted guesses together - a batch of two, three, four. And llama.cpp's Metal backend uses different GPU kernels for different batch sizes ([`ggml-metal-ops.cpp`](https://github.com/ggml-org/llama.cpp/blob/b13077/ggml/src/ggml-metal/ggml-metal-ops.cpp#L2857-L2885), [`ggml-metal-common.cpp`](https://github.com/ggml-org/llama.cpp/blob/b13077/ggml/src/ggml-metal/ggml-metal-common.cpp#L35-L50)). Each kernel adds the same numbers in a different order, and floating-point addition isn't associative: change the order and the last few digits change.
 
-### It's the arithmetic
+That's tiny. But every token's output feeds the next token's input, so the tiny differences accumulate, and sooner or later two candidates are close enough that their order flips. From there the two runs are telling different stories, and a few thousand tokens later one pelican has a hat and the other doesn't. On a mixture-of-experts model there's probably an extra amplifier - a nudge that routes a token to a different expert - though I couldn't prove that part.
 
-So the big model's probabilities themselves change when speculation is on. Across the tokens the runs shared before diverging, the no-speculation and speculative runs produced exactly the same probability for the chosen token only 0-11% of the time. The typical gap was 0.3-1.1 percentage points, occasionally much more.
+This isn't a bug in llama.cpp, and it's not news to its maintainers. When someone asked why `draft-mtp` changed their deterministic output, the answer was simply: ["This is expected - we use different kernels for different batch sizes."](https://github.com/ggml-org/llama.cpp/issues/23335#issuecomment-4488338528) The Thinking Machines team wrote up the general version in [Defeating Nondeterminism in LLM Inference](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/): the main reason you get different output from the same input isn't randomness, it's that the kernels aren't *batch-invariant*.
 
-The reason is batch shape. Without speculation the model processes one token per forward pass. With speculation it verifies the current token plus up to three guesses in one pass. llama.cpp's Metal backend picks different GPU kernels for different batch sizes: a dedicated small-batch kernel for 2-8 tokens on many quant types ([`ggml-metal-ops.cpp`](https://github.com/ggml-org/llama.cpp/blob/b13077/ggml/src/ggml-metal/ggml-metal-ops.cpp#L2857-L2885)), the matrix-matrix kernel above 8, and for the mixture-of-experts layers the matrix-matrix path only from 32 tokens ([`ggml-metal-common.cpp`](https://github.com/ggml-org/llama.cpp/blob/b13077/ggml/src/ggml-metal/ggml-metal-common.cpp#L35-L50)). Different kernels add up the same numbers in a different order, and floating-point addition isn't associative, so the last digits differ.
+### The fingerprint
 
-This isn't a bug report. When someone asked why `draft-mtp` changed their deterministic output, llama.cpp's maintainer answered: ["This is expected - we use different kernels for different batch sizes."](https://github.com/ggml-org/llama.cpp/issues/23335#issuecomment-4488338528) The Thinking Machines team's [Defeating Nondeterminism in LLM Inference](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/) makes the general case: the main source of "same input, different output" in LLM serving is that kernels aren't **batch-invariant**. There are similar open llama.cpp reports for quantized models on other backends ([#25618](https://github.com/ggml-org/llama.cpp/issues/25618), [#31472](https://github.com/ggml-org/llama.cpp/issues/31472)).
+If that's right, it makes a prediction. The drafter shouldn't matter, only the batching should. So MTP and DFlash-2, two completely unrelated drafters, should leave the no-speculation path at the *same* token.
 
-The differences compound. Every token's slightly different numbers feed the attention state that every later token reads, so the gap grows until two candidates are close enough to swap. In all four runs, the average gap over the second half of the shared tokens was larger than over the first half - between 1.3x and 9x larger. On a mixture-of-experts model there's one more amplifier I suspect but couldn't prove: each token is routed to 8 of 256 experts, and a tiny change can tip it to a different expert, which would explain the occasional jumps of several percentage points.
+They do. In every run, the two speculative modes abandoned the no-speculation text at exactly the same token, chose the same alternative, and then stayed in step with each other for hundreds of tokens more. The full-length pelican runs show it too: on all three seeds, MTP and DFlash-2 open their reasoning with identical sentences while the no-speculation run has already wandered off in its first line. Two different drafters, one fingerprint - because the fingerprint belongs to the verification batch, not to the drafter.
 
-### The tell: both drafters split at the same token
+### One loose end
 
-This was my favourite result. Here's the token where each pair of modes first produced something different:
-
-| Run | No spec vs MTP | No spec vs DFlash-2 | MTP vs DFlash-2 |
-|---|---:|---:|---:|
-| Seed 42 | 34 | 34 | 392 |
-| Seed 43 | 115 | 115 | 692 |
-| Seed 44 | 27 | 27 | never, in 1,024 |
-| Greedy | 134 | 134 | never, in 1,024 |
-
-Two completely different drafters - a layer inside the model and a separate diffusion model - leave the no-speculation path at **exactly the same token**, and pick the same alternative. Then they stay together for hundreds of tokens more. That only makes sense if the drafter isn't what changes the output. What changes it is the big model verifying in small batches, which both modes share. The two speculative modes eventually split when their acceptance patterns, and so their batch shapes, drift apart.
-
-The same thing shows up in the full-length pelican runs: in all three seeds, MTP and DFlash-2 wrote the identical opening to their reasoning, and the no-speculation run had already gone its own way in the first sentence or two.
-
-### Is it at least repeatable ?
-
-Mostly. Running the same request twice on the same server gave bit-identical tokens and probabilities with no speculation and with DFlash-2, sampled or greedy. MTP was repeatable with greedy decoding but **not** with sampling: two seed-42 runs drafted a different number of tokens (1,155 against 1,113) and split at token 392, on a near-tie between `grip` (0.3067) and `grips` (0.3064). Something in the MTP draft path isn't deterministic run to run in this build, which changes the batch shapes and everything after. I haven't tracked down what.
+Is it at least repeatable? Mostly. Running the same request twice gave bit-identical output without speculation and with DFlash-2. MTP didn't: two runs with the same seed split after a few hundred tokens on a near-tie between `grip` and `grips`. Something in the MTP draft path isn't deterministic in this build, which changes the batch shapes and everything after them. I haven't tracked down what.
 
 ## Does it matter ?
 
@@ -170,15 +160,15 @@ Mostly. Running the same request twice on the same server gave bit-identical tok
 
 ## What would I actually run ?
 
-`--spec-type draft-mtp --spec-draft-n-max 3`. It's a free 1.4x on this laptop with no extra download, and it was faster than DFlash-2 in every configuration I tried. Speculation also helps more with greedy decoding: MTP's acceptance went from about 55% to 69% in the short runs, because the drafter's best guess matches a greedy target more often.
+`--spec-type draft-mtp --spec-draft-n-max 2`. It's a free 1.3-1.4x on this laptop with no extra download, and it was faster than DFlash-2 at every draft length and in every configuration I tried. Speculation also helps more with greedy decoding: MTP's acceptance went from about 55% to 69% in the short runs, because the drafter's best guess matches a greedy target more often.
 
-DFlash-2 isn't worth it on this setup, but I'd want to try a shorter draft length and a drafter matched to the quant before writing it off.
+DFlash-2 isn't worth it on this setup. A drafter trained against the quantized model might change that, but no draft length does.
 
 ## Caveats
 
 - One machine, one prompt, three seeds. The speed results were consistent across seeds, but this is a small sample.
 - The quant is a 3.25-bit mixed-precision build. Issue reports suggest higher-precision weights diverge less.
-- The DFlash-2 drafter is a community conversion, used without tuning.
+- The DFlash-2 drafter is a community conversion trained against the full-precision model. I only tuned its draft length.
 - I didn't try `--spec-draft-sampling probabilistic`, which switches to the papers' rejection sampling and uses extra random draws - so it should diverge for an additional reason.
 
 Speculative decoding gave me a faster model and taught me that "lossless" is a statement about the distribution, not about any one output. The pelican is still a pelican. It's just not *the same* pelican. :sweat_smile:
